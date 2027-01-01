@@ -557,6 +557,17 @@ local function getItemSlot(slotName)
 	fail("%s is not a slot that the build uses now. Slots: %s", slotName, table.concat(slotNames, ", "))
 end
 
+local function hasGrantedSkill(item)
+	return item and item.grantedSkills and #item.grantedSkills > 0
+end
+
+local function grantedSkillNote(slotName, isGrantedByNewItem)
+	local equippedItem = build.itemsTab.items[build.itemsTab.slots[slotName].selItemId]
+	if isGrantedByNewItem or hasGrantedSkill(equippedItem) then
+		return "The new or the equipped item grants a skill. The differences do not add or remove that skill"
+	end
+end
+
 local function compareItem(itemText, slotName, calculate, baseOutput)
 	local item = new("Item"):Item(checkString(itemText, "item"))
 	if not item.base then
@@ -565,7 +576,11 @@ local function compareItem(itemText, slotName, calculate, baseOutput)
 		fail("%s does not fit in %s", item.name, slotName)
 	end
 	local output = calculate({ repSlotName = slotName, repItem = item }, false)
-	return { name = item.name, differences = statDifferences(baseOutput, output) }
+	return {
+		name = item.name,
+		differences = statDifferences(baseOutput, output),
+		note = grantedSkillNote(slotName, hasGrantedSkill(item)),
+	}
 end
 
 local function compareItems(arguments)
@@ -583,12 +598,15 @@ end
 local function startLogin()
 	if not login.isPending then
 		login = { isPending = true }
-		main.api:FetchAuthToken(function(_, errMsg)
+		-- PoB clears the tokens of the object whose login fails, so a login that still works is kept apart
+		local loginApi = new("PoEAPI"):PoEAPI()
+		loginApi:FetchAuthToken(function(_, errMsg)
 			login.isPending = false
 			login.errorText = errMsg
-			if main.api.authToken then
-				main.api:UpdateMain()
+			if not errMsg then
+				main.api = loginApi
 			end
+			main.api:UpdateMain()
 		end)
 		runSubScripts()
 	end
@@ -616,9 +634,11 @@ end
 local tradeRequests = new("TradeQueryRequests"):TradeQueryRequests()
 local fetchedItems = { }
 local listedTimes = { }
+local skillGrantingIds = { }
 
--- PoB leaves the listing time out of its results and stops at a listing without a price. It also never
--- reports back when a listing is gone between the search and the fetch, so the fetched items are kept here too
+-- PoB leaves the listing time and granted skills out of its results and stops at a listing without a price.
+-- It also never reports back when a listing is gone between the search and the fetch, so the fetched items
+-- are kept here too
 local fetchResultBlock = tradeRequests.FetchResultBlock
 function tradeRequests:FetchResultBlock(url, callback)
 	fetchResultBlock(self, url, function(items, errMsg)
@@ -634,6 +654,7 @@ function tradeRequests:FetchResultBlock(url, callback)
 		if response and response.result then
 			for _, entry in pairs(response.result) do
 				listedTimes[entry.id] = entry.listing.indexed
+				skillGrantingIds[entry.id] = hasGrantedSkill(entry.item)
 				entry.listing.price = entry.listing.price or { }
 			end
 			body = dkjson.encode(response)
@@ -656,12 +677,15 @@ local function runTradeRequests(isDone)
 	local deadline = os.time() + maxTradeTime
 	local retryTime = 0
 	while not isDone() and (queue.search[1] or queue.fetch[1]) do
+		if retryTime > deadline then
+			fail("the trade site limits requests. Try again in %d seconds", math.max(retryTime - os.time(), 1))
+		elseif os.time() > deadline then
+			fail("the trade search took too long and was stopped after %d seconds", maxTradeTime)
+		end
 		tradeRequests:ProcessQueue(function(seconds)
 			retryTime = os.time() + seconds
 		end)
-		if math.max(retryTime, os.time()) > deadline then
-			fail("the trade site limits requests. Try again in %d seconds", math.max(retryTime - os.time(), 1))
-		elseif #subScripts == 0 then
+		if #subScripts == 0 then
 			require("socket").sleep(1)
 		end
 		runSubScripts()
@@ -674,6 +698,9 @@ end
 local function searchTrade(limit, startSearch)
 	fetchedItems = { }
 	listedTimes = { }
+	skillGrantingIds = { }
+	tradeRequests.requestQueue.search = { }
+	tradeRequests.requestQueue.fetch = { }
 	tradeRequests.maxFetchPerSearch = limit
 	local isDone = false
 	local items, searchError
@@ -681,8 +708,6 @@ local function searchTrade(limit, startSearch)
 		isDone, items, searchError = true, foundItems, errMsg
 	end)
 	local hasRun, runError = pcall(runTradeRequests, function() return isDone end)
-	tradeRequests.requestQueue.search = { }
-	tradeRequests.requestQueue.fetch = { }
 	launch.promptMsg = nil
 	if not hasRun then
 		error(runError, 0)
@@ -767,12 +792,18 @@ local function generateUpgradeQuery(slot, options)
 		query, queryError = queryTable, errMsg
 	end
 	tradeGenerator:StartQuery(slot, options)
-	if not tradeGenerator.calcContext.co then
+	local weightThread = tradeGenerator.calcContext.co
+	if not weightThread then
 		fail("PoB cannot generate a weighted search for %s", slot.slotName)
 	end
-	while tradeGenerator.calcContext.co do
-		tradeGenerator:OnFrame()
+	-- TradeQueryGenerator:OnFrame does the same, but an installed PoB hides the error there
+	while coroutine.status(weightThread) ~= "dead" do
+		local isOk, errMsg = coroutine.resume(weightThread, tradeGenerator)
+		if not isOk then
+			fail("PoB could not work out the search weights: %s", errMsg)
+		end
 	end
+	tradeGenerator:FinishQuery()
 	if queryError then
 		error(queryError, 0)
 	end
@@ -797,7 +828,11 @@ local function testUpgrade(listing, slotName, statWeights)
 	item:BuildAndParseRaw()
 	build.itemsTab:CopyAnointsAndAugments(item, true, true, slotName)
 	local output = calculate({ repSlotName = slotName, repItem = item })
-	return weightedGain(baseOutput, output, statWeights), statDifferences(baseOutput, output)
+	return {
+		gain_percent = weightedGain(baseOutput, output, statWeights),
+		differences = statDifferences(baseOutput, output),
+		note = grantedSkillNote(slotName, hasGrantedSkill(item) or skillGrantingIds[listing.id]),
+	}
 end
 
 local function searchUpgrades(arguments)
@@ -828,12 +863,13 @@ local function searchUpgrades(arguments)
 	local results = jsonArray({ })
 	for index, listing in ipairs(build.itemsTab.tradeQuery:FilterToSafeItems(listings, slotName)) do
 		local result = describeListing(listing)
-		local isTested, gain, differences = pcall(testUpgrade, listing, slotName, statWeights)
+		local isTested, test = pcall(testUpgrade, listing, slotName, statWeights)
 		if isTested then
-			result.gain_percent = gain
-			result.differences = differences
+			result.gain_percent = test.gain_percent
+			result.differences = test.differences
+			result.note = test.note
 		else
-			result.error = tostring(gain)
+			result.error = tostring(test)
 		end
 		results[index] = result
 	end
